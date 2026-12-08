@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/containerd/containerd/v2/core/diff/apply"
@@ -180,6 +181,56 @@ func TestHTTPDefaultName(t *testing.T) {
 	}()
 
 	dt, err := readFile(ctx, ref, "download")
+	require.NoError(t, err)
+	require.Equal(t, dt, []byte("content1"))
+
+	ref.Release(context.TODO())
+	ref = nil
+}
+
+func TestHTTPFilenameTraversal(t *testing.T) {
+	t.Parallel()
+	ctx := context.TODO()
+
+	hs, err := newHTTPSource(t)
+	require.NoError(t, err)
+
+	resp := httpserver.Response{
+		Etag:    identity.NewID(),
+		Content: []byte("content1"),
+	}
+	server := httpserver.NewTestServer(map[string]httpserver.Response{
+		"/foo": resp,
+	})
+	defer server.Close()
+
+	// filename that would resolve to a file inside escapeDir if it was
+	// joined with the snapshot directory without sanitization
+	escapeDir := t.TempDir()
+	rel := strings.TrimPrefix(filepath.ToSlash(strings.TrimPrefix(escapeDir, filepath.VolumeName(escapeDir))), "/")
+	filename := strings.Repeat("../", 64) + rel + "/pwned"
+
+	id := &HTTPIdentifier{URL: server.URL + "/foo", Filename: filename}
+
+	h, err := hs.Resolve(ctx, id, nil, nil)
+	require.NoError(t, err)
+
+	_, _, _, _, err = h.CacheKey(ctx, nil, 0)
+	require.NoError(t, err)
+
+	ref, err := h.Snapshot(ctx, nil)
+	require.NoError(t, err)
+	defer func() {
+		if ref != nil {
+			ref.Release(context.WithoutCancel(ctx))
+			ref = nil
+		}
+	}()
+
+	_, err = os.Stat(filepath.Join(escapeDir, "pwned"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	dt, err := readFile(ctx, ref, "pwned")
 	require.NoError(t, err)
 	require.Equal(t, dt, []byte("content1"))
 
